@@ -18,6 +18,7 @@ import models
 import processing
 import schemas
 
+APP_VERSION = "1.0.0"
 FINISHED_STATUSES = (models.JobStatus.COMPLETED, models.JobStatus.FAILED)
 mimetypes.add_type("model/gltf-binary", ".glb")
 
@@ -38,7 +39,7 @@ async def lifespan(app: FastAPI):
         yield
 
 
-app = FastAPI(title="Drone 3D Scanner API", lifespan=lifespan)
+app = FastAPI(title="Drone 3D Scanner API", version=APP_VERSION, lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.mount("/public", StaticFiles(directory=database.DATA_DIR / "public", check_dir=False), name="public")
 
