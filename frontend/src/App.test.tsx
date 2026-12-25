@@ -57,4 +57,33 @@ describe('Scanner', () => {
     expect(screen.getByRole('img', { name: 'Tető felülnézete' })).toHaveAttribute('src', '/api/public/7/orthophoto.png?v=2026-11-26T00%3A00%3A00Z');
     expect(screen.getByRole('link', { name: 'TIFF letöltése' })).toHaveAttribute('href', '/api/jobs/7/download/orthophoto');
   });
+
+  it('shows live ODM stage and opens the live processing log', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/jobs/')) {
+        return Response.json([{
+          id: 9,
+          name: 'Udvar',
+          status: 'PROCESSING_ODM',
+          progress_stage: 'openmvs',
+          processing_log_path: '/jobs/9/log',
+          created_at: '2026-12-25T21:30:00Z',
+        }]);
+      }
+      if (url.endsWith('/jobs/9/log?lines=80')) {
+        return new Response('[INFO] Running openmvs stage\nDensifying point cloud...', {
+          headers: { 'Content-Type': 'text/plain' },
+        });
+      }
+      return Response.json([]);
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Szkennelések' }));
+
+    expect(await screen.findByText('Sűrű pontfelhő készítése')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Napló' }));
+    expect(await screen.findByText(/Densifying point cloud/)).toBeInTheDocument();
+  });
 });

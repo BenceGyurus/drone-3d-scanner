@@ -118,3 +118,27 @@ def test_completed_model_download_is_an_attachment(api):
     assert response.content == b"glTF model"
     assert response.headers["content-disposition"] == f'attachment; filename="scan-{job_id}-model.glb"'
     assert client.get(f"/jobs/{job_id}/download/orthophoto").status_code == 404
+
+
+def test_running_scan_exposes_stage_and_tail_log(api):
+    client, _, sessions, data_dir = api
+    job_id = upload_video(client).json()["id"]
+    log_path = data_dir / str(job_id) / "processing.log"
+    log_path.write_text("\x1b[39m[INFO] Running opensfm stage\x1b[0m\nline 2\nline 3\n")
+    with sessions() as db:
+        db.get(ScanJob, job_id).status = JobStatus.PROCESSING_ODM
+        db.commit()
+
+    with patch.dict("main.processing.ACTIVE_STAGES", {job_id: "opensfm"}):
+        job = client.get(f"/jobs/{job_id}").json()
+
+    assert job["progress_stage"] == "opensfm"
+    assert job["processing_log_path"] == f"/jobs/{job_id}/log"
+
+    tail = client.get(f"{job['processing_log_path']}?lines=2")
+    assert tail.status_code == 200
+    assert tail.text == "line 2\nline 3"
+    assert tail.headers["cache-control"] == "no-store"
+
+    full_tail = client.get(f"{job['processing_log_path']}?lines=10")
+    assert full_tail.text == "[INFO] Running opensfm stage\nline 2\nline 3"

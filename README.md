@@ -16,7 +16,7 @@ A felület a [http://localhost](http://localhost) címen nyílik meg. A szerver 
 
 - **Udvar.** A lefelé néző kamerával készíts egymást átfedő sávokat, majd külön ferde sorozatot a fa és az épületek körül. Ha a lomb alatti talaj is fontos, fotózd meg oldalról vagy a lomb alól, ahol rálátsz. Az ortofotón a lombkorona takarja a talajt, a láthatóvá tett részeket a forgatható 3D modellen lehet ellenőrizni.
 - **Tető.** Menj körbe több szögből. Készíts felső képeket is, és ügyelj rá, hogy a tetősíkok, az eresz és az épület sarkai több felvételen közösen látszódjanak.
-- **Részletesség.** Használd az eredeti, éles JPEG-eket. A szomszédos felvételek nagyjából 75–80%-a fedje egymást. Egy szkenneléshez lehetőleg azonos kamerát és zoomállást használj. Videónál az FFmpeg másodpercenként két képkockát vesz ki, az eredeti képméreten.
+- **Részletesség.** Használd az eredeti, éles JPEG-eket. A szomszédos felvételek nagyjából 75–80%-a fedje egymást. Egy szkenneléshez lehetőleg azonos kamerát és zoomállást használj. Videónál az FFmpeg rövid klipeknél legfeljebb másodpercenként két képkockát vesz ki, hosszabb videóknál pedig automatikusan nagyjából `VIDEO_MAX_FRAMES` (alapértelmezésben `120`) egyenletesen elosztott képkockára ritkít az eredeti képméreten.
 - **Helymeghatározás.** A JPEG-ek GPS-adatai megmaradnak. Videóképkockákból helyi felülnézet készülhet, amelynek nincs hiteles földrajzi pozíciója vagy méretaránya.
 
 ## Feldolgozás

@@ -6,9 +6,9 @@ import shutil
 from typing import Literal
 import uuid
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text, update
 from sqlalchemy.orm import Session
@@ -18,7 +18,7 @@ import models
 import processing
 import schemas
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 FINISHED_STATUSES = (models.JobStatus.COMPLETED, models.JobStatus.FAILED)
 mimetypes.add_type("model/gltf-binary", ".glb")
 
@@ -112,7 +112,9 @@ def find_job(db, job_id):
 
 def job_response(job):
     result = schemas.ScanJob.model_validate(job)
-    if job.status == models.JobStatus.FAILED and log_path(job.id).is_file():
+    if job.status == models.JobStatus.PROCESSING_ODM:
+        result.progress_stage = processing.ACTIVE_STAGES.get(job.id)
+    if job.status != models.JobStatus.COMPLETED and log_path(job.id).is_file():
         result.processing_log_path = f"/jobs/{job.id}/log"
     return result
 
@@ -122,11 +124,20 @@ def log_path(job_id):
 
 
 @app.get("/jobs/{job_id}/log")
-def download_log(job_id: int, db: Session = Depends(database.get_db)):
+def download_log(
+    job_id: int,
+    lines: int | None = Query(None, ge=1, le=500),
+    db: Session = Depends(database.get_db),
+):
     find_job(db, job_id)
     path = log_path(job_id)
     if not path.is_file():
         raise HTTPException(404, "No processing log is available.")
+    if lines is not None:
+        return PlainTextResponse(
+            processing.read_log_tail(path, lines),
+            headers={"Cache-Control": "no-store"},
+        )
     return FileResponse(path, media_type="text/plain", filename=f"scan-{job_id}.log")
 
 

@@ -141,7 +141,7 @@ def test_separate_videos_do_not_overwrite_frames(scan):
     for video in video_paths:
         video.write_bytes(b"video")
 
-    def extract(video, pattern):
+    def extract(video, pattern, fps=processing.DEFAULT_VIDEO_FPS):
         for index in (1, 2):
             Path(str(pattern) % index).write_bytes(f"{video.name}:{index}".encode())
 
@@ -199,3 +199,44 @@ def test_odm_container_prefers_explicit_host_data_dir(monkeypatch):
 
     run.assert_not_called()
     assert "type=bind,source=/custom/host/data/7,target=/datasets/7" in command
+
+
+def test_run_odm_streams_log_and_tracks_active_stage(tmp_path):
+    log_path = tmp_path / "processing.log"
+    observed = []
+
+    class FakeProcess:
+        def __init__(self, *args, **kwargs):
+            self.stdout = [
+                b"\x1b[39m[INFO] Running dataset stage\x1b[0m\n",
+                b"\x1b[39m[INFO] Running openmvs stage\x1b[0m\n",
+            ]
+
+        def wait(self):
+            observed.append(processing.ACTIVE_STAGES.get(42))
+            return 0
+
+    try:
+        with patch("processing.subprocess.Popen", FakeProcess):
+            processing.run_odm(["docker", "run"], log_path=log_path, job_id=42)
+        assert observed == ["openmvs"]
+        assert "Running openmvs stage" in log_path.read_text()
+    finally:
+        processing.ACTIVE_STAGES.pop(42, None)
+
+
+def test_video_extraction_fps_caps_total_frames_for_long_videos(monkeypatch):
+    monkeypatch.delenv("VIDEO_FPS", raising=False)
+    monkeypatch.delenv("VIDEO_MAX_FRAMES", raising=False)
+
+    with patch("processing.video_duration_seconds", return_value=180.0):
+        assert processing.video_extraction_fps([Path("long.mp4")]) == pytest.approx(120 / 180)
+
+    with patch("processing.video_duration_seconds", return_value=30.0):
+        assert processing.video_extraction_fps([Path("short.mp4")]) == pytest.approx(2.0)
+
+    with patch("processing.video_duration_seconds", side_effect=[90.0, 90.0]):
+        assert processing.video_extraction_fps([Path("a.mp4"), Path("b.mp4")]) == pytest.approx(120 / 180)
+
+    with patch("processing.video_duration_seconds", return_value=None):
+        assert processing.video_extraction_fps([Path("unknown.mp4")]) == pytest.approx(2.0)

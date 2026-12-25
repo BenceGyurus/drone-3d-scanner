@@ -12,18 +12,55 @@ import subprocess
 import database
 from models import JobStatus, ScanJob
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("uvicorn.error")
 DATA_DIR = database.DATA_DIR
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi"}
 PHOTO_EXTENSIONS = {".jpg", ".jpeg"}
 ODM_IMAGE = "opendronemap/odm@sha256:c0d9a0c56fcb97277b9a9f0c30f2c274afb14344ec378c9bb1d231623017596b"
 ORTHOPHOTO_RESOLUTION = 2
+DEFAULT_VIDEO_FPS = 2.0
+DEFAULT_VIDEO_MAX_FRAMES = 120
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+STAGE_PATTERN = re.compile(r"\[INFO\]\s+Running\s+([a-z0-9_]+)\s+stage", re.IGNORECASE)
+ACTIVE_STAGES: dict[int, str] = {}
 
 
-def extract_frames(video, pattern):
+def video_duration_seconds(video: Path) -> float | None:
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(video)],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    if result.returncode:
+        return None
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError:
+        return None
+    return duration if math.isfinite(duration) and duration > 0 else None
+
+
+def video_extraction_fps(videos: list[Path]) -> float:
+    max_fps = float(os.getenv("VIDEO_FPS", str(DEFAULT_VIDEO_FPS)))
+    max_frames = int(os.getenv("VIDEO_MAX_FRAMES", str(DEFAULT_VIDEO_MAX_FRAMES)))
+    if max_frames <= 0:
+        return max_fps
+    durations = [duration for video in videos if (duration := video_duration_seconds(video)) is not None]
+    if len(durations) != len(videos) or not durations:
+        return max_fps
+    total_duration = sum(durations)
+    return min(max_fps, max(0.05, max_frames / total_duration))
+
+
+def extract_frames(video, pattern, fps: float = DEFAULT_VIDEO_FPS):
+    fps_value = f"{fps:.4f}".rstrip("0").rstrip(".")
     result = subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-i", str(video), "-map", "0:v:0",
-         "-vf", "fps=2", "-q:v", "2", "-threads", "2", str(pattern)],
+         "-vf", f"fps={fps_value}", "-q:v", "2", "-threads", "2", str(pattern)],
         capture_output=True,
         text=True,
     )
@@ -70,6 +107,7 @@ def odm_container(job_id, *options):
 
     return [
         "docker", "run", "--rm", "--shm-size", "1g",
+        "-e", "PYTHONUNBUFFERED=1",
         "--user", f"{os.getuid()}:{os.getgid()}",
         "--mount", f"type=bind,source={host_data / str(job_id)},target=/datasets/{job_id}",
         *options,
@@ -106,26 +144,66 @@ def rerender_local_orthophoto(job_id, orthophoto, log_path, long_side):
         "-outputCornerFile", f"{project}/odm_orthophoto/detail_corners.txt",
         "-resolution", str(pixels_per_unit),
     ]
-    run_odm(command, log_path=log_path)
+    if job_id is not None:
+        ACTIVE_STAGES[job_id] = "rerender_orthophoto"
+    run_odm(command, log_path=log_path, job_id=job_id)
     detail.replace(orthophoto)
 
 
-def run_odm(cmd, log_path):
+def strip_ansi(text: str) -> str:
+    return ANSI_ESCAPE.sub("", text)
+
+
+def read_log_tail(log_path: Path, lines: int) -> str:
+    size = log_path.stat().st_size
+    with log_path.open("rb") as handle:
+        handle.seek(max(0, size - 65536))
+        chunk = handle.read().decode("utf-8", errors="replace")
+    cleaned = [strip_ansi(line).rstrip() for line in chunk.splitlines()]
+    return "\n".join(cleaned[-lines:])
+
+
+def _record_odm_line(job_id: int | None, raw_line: bytes):
+    line = strip_ansi(raw_line.decode("utf-8", errors="replace")).strip()
+    if not line:
+        return
+    if "Pulling from " in line or "Unable to find image" in line:
+        if job_id is not None:
+            ACTIVE_STAGES[job_id] = "pulling"
+        log.info("Scan %s: %s", job_id, line)
+        return
+    if match := STAGE_PATTERN.search(line):
+        stage = match.group(1).lower()
+        if job_id is not None:
+            ACTIVE_STAGES[job_id] = stage
+        log.info("Scan %s: ODM stage -> %s", job_id, stage)
+        return
+    if any(marker in line for marker in ("[INFO] Loading ", "[INFO] Found ", "[INFO] Initializing ODM", "[ERROR]", "Status: Downloaded")):
+        log.info("Scan %s: %s", job_id, line)
+
+
+def run_odm(cmd, log_path, job_id: int | None = None):
     with log_path.open("ab") as output:
         start = output.tell()
-        result = subprocess.run(cmd, stdout=output, stderr=subprocess.STDOUT)
-    if result.returncode == 0:
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert process.stdout is not None
+        for raw_line in process.stdout:
+            output.write(raw_line)
+            output.flush()
+            _record_odm_line(job_id, raw_line)
+        returncode = process.wait()
+    if returncode == 0:
         return
 
     with log_path.open("rb") as output:
         output.seek(max(start, log_path.stat().st_size - 8192))
-        tail = output.read().decode("utf-8", errors="replace").strip()
-    if result.returncode == 137 or "Killed" in tail or "Error code 137" in tail:
+        tail = strip_ansi(output.read().decode("utf-8", errors="replace")).strip()
+    if returncode == 137 or "Killed" in tail or "Error code 137" in tail:
         raise RuntimeError("ODM was killed. Check available RAM or lower ODM_POINT_CLOUD_QUALITY.")
-    if result.returncode == 125:
+    if returncode == 125:
         raise RuntimeError(f"Docker could not start ODM. {tail[-800:]}")
     raise RuntimeError(
-        f"ODM failed (exit {result.returncode}). Check photo overlap and sharpness, "
+        f"ODM failed (exit {returncode}). Check photo overlap and sharpness, "
         "then see the processing log for details."
     )
 
@@ -183,20 +261,27 @@ def process_scan_task(job_id: int, captures: list[Path]):
             images.mkdir()
             job.status = JobStatus.EXTRACTING_FRAMES
             db.commit()
+            log.info("Scan %s: preparing %d capture file(s)", job_id, len(captures))
+            videos = [source for source in captures if source.suffix in VIDEO_EXTENSIONS]
+            video_fps = video_extraction_fps(videos) if videos else DEFAULT_VIDEO_FPS
+            if videos:
+                log.info("Scan %s: extracting video frames at %.3g fps", job_id, video_fps)
             for index, source in enumerate(captures):
                 if source.suffix in VIDEO_EXTENSIONS:
-                    extract_frames(source, images / f"capture_{index:04d}_%06d.jpg")
+                    extract_frames(source, images / f"capture_{index:04d}_%06d.jpg", fps=video_fps)
                 else:
                     # Keep original EXIF and avoid storing two copies of large JPEG inputs.
                     os.link(source, images / f"capture_{index:04d}.jpg")
 
-            if len(list(images.iterdir())) < 3:
+            frame_count = len(list(images.iterdir()))
+            if frame_count < 3:
                 raise RuntimeError("A scan needs at least 3 overlapping photos or video frames.")
 
             job.status = JobStatus.PROCESSING_ODM
             db.commit()
+            log.info("Scan %s: extracted %d images, starting ODM", job_id, frame_count)
             log_path = job_folder / "processing.log"
-            run_odm(odm_command(job_id), log_path=log_path)
+            run_odm(odm_command(job_id), log_path=log_path, job_id=job_id)
 
             model = job_folder / "odm_texturing" / "odm_textured_model_geo.glb"
             orthophoto = job_folder / "odm_orthophoto" / "odm_orthophoto.tif"
@@ -217,6 +302,7 @@ def process_scan_task(job_id: int, captures: list[Path]):
 
             job.status = JobStatus.DOWNLOADING_RESULTS
             db.commit()
+            log.info("Scan %s: publishing GLB model and orthophoto", job_id)
             staging.mkdir()
             create_orthophoto_preview(orthophoto, staging / "orthophoto.png")
             write_y_up_model(model, staging / "model.glb")
@@ -232,6 +318,7 @@ def process_scan_task(job_id: int, captures: list[Path]):
                 log.exception("Could not clean up scan %s", job_id)
             job.status = JobStatus.COMPLETED
             db.commit()
+            log.info("Scan %s: completed", job_id)
         except Exception as error:
             log.exception("Scan %s failed", job_id)
             db.rollback()
@@ -240,3 +327,5 @@ def process_scan_task(job_id: int, captures: list[Path]):
             job.status = JobStatus.FAILED
             job.error_message = str(error)
             db.commit()
+        finally:
+            ACTIVE_STAGES.pop(job_id, None)

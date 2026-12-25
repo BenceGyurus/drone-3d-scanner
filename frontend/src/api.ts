@@ -4,6 +4,7 @@ export type Job = {
   id: number;
   name: string;
   status: string;
+  progress_stage?: string | null;
   error_message?: string | null;
   processing_log_path?: string | null;
   latitude?: number | null;

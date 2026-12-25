@@ -16,6 +16,7 @@ services:
       ODM_DISCOVER_DATA_MOUNT: "1"
       ODM_MAX_CONCURRENCY: ${ODM_MAX_CONCURRENCY:-2}
       ODM_POINT_CLOUD_QUALITY: ${ODM_POINT_CLOUD_QUALITY:-high}
+      VIDEO_MAX_FRAMES: ${VIDEO_MAX_FRAMES:-120}
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2).close()"]
       interval: 5s

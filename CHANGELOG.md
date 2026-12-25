@@ -2,6 +2,14 @@
 
 A projekt a [Semantic Versioning](https://semver.org/) szabályait követi (`MAJOR.MINOR.PATCH`).
 
+## [1.1.0]
+
+### Hozzáadva
+- Élő ODM fáziskövetés (`progress_stage`) és fázis-mérföldkövek naplózása a backend Docker logba (Grafana/Loki kompatibilis, alacsony zajú kimenet).
+- Élő, 5 másodpercenként frissülő feldolgozási napló (`GET /jobs/{id}/log?lines=80`) és lenyitható **Napló** nézet a felületen aktív és hibás szkennelésekhez is.
+- Adaptív videó képkocka-mintavétel `ffprobe` alapon (`VIDEO_MAX_FRAMES`, alapértelmezésben `120`; `VIDEO_FPS`, alapértelmezésben `2.0`), hogy a hosszabb videók is gyorsan és alacsonyabb RAM-igénnyel fussanak le.
+- Major SemVer Docker tag (`:1`) kiadása a CI/CD pipeline-ban a Watchtower-barát automatikus frissítéshez.
+
 ## [1.0.1]
 
 ### Javítva
