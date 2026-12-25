@@ -2,11 +2,6 @@ fastapi
 uvicorn[standard]
 sqlalchemy
 pydantic
-ffmpeg-python
-
 python-multipart
-aiofiles
 pytest
-pytest-asyncio
-requests
 httpx

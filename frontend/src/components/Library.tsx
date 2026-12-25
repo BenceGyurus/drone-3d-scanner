@@ -1,132 +1,135 @@
-import { useState, useEffect } from 'react';
-import { API_URL, type Job } from '../App';
-import { Layers, Trash2, Map as MapIcon, RefreshCw } from 'lucide-react';
-import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet';
-import 'leaflet/dist/leaflet.css';
-import L from 'leaflet';
+import { useEffect, useRef, useState } from 'react';
+import { ChevronRight, RefreshCw, Trash2 } from 'lucide-react';
+import { API_URL, type Job } from '../api';
 
-// Fix for default marker icon in react-leaflet
-delete (L.Icon.Default.prototype as any)._getIconUrl;
-L.Icon.Default.mergeOptions({
-  iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon-2x.png',
-  iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon.png',
-  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
-});
-
+const statusLabel: Record<string, string> = {
+  PENDING: 'Sorban áll',
+  EXTRACTING_FRAMES: 'Felvételek előkészítése',
+  UPLOADING_TO_ODM: 'Felvételek előkészítése',
+  PROCESSING_ODM: '3D rekonstrukció',
+  DOWNLOADING_RESULTS: 'Eredmények mentése',
+  COMPLETED: 'Elkészült',
+  FAILED: 'Sikertelen',
+};
+const dateFormat = new Intl.DateTimeFormat('hu-HU', { dateStyle: 'medium', timeStyle: 'short' });
 
 interface LibraryProps {
   onViewJob: (job: Job) => void;
+  onNewScan: () => void;
 }
 
-export default function Library({ onViewJob }: LibraryProps) {
+export default function Library({ onViewJob, onNewScan }: LibraryProps) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [loading, setLoading] = useState(true);
-
-  const fetchJobs = async () => {
-    try {
-      const response = await fetch(`${API_URL}/jobs/`);
-      const data = await response.json();
-      setJobs(data);
-    } catch (err) {
-      console.error('Failed to fetch jobs', err);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const [refresh, setRefresh] = useState(0);
+  const [error, setError] = useState('');
+  const [deleteError, setDeleteError] = useState('');
+  const deleting = useRef(false);
 
   useEffect(() => {
-    fetchJobs();
-    const interval = setInterval(fetchJobs, 10000);
-    return () => clearInterval(interval);
-  }, []);
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
 
-  const handleDelete = async (id: number) => {
-    if (!confirm('Are you sure you want to delete this scan?')) return;
-    
-    try {
-      await fetch(`${API_URL}/jobs/${id}`, { method: 'DELETE' });
-      fetchJobs();
-    } catch (err) {
-      console.error('Failed to delete job', err);
+    async function fetchJobs() {
+      try {
+        const response = await fetch(`${API_URL}/jobs/`, { signal: controller.signal });
+        if (!response.ok) throw new Error();
+        const next: Job[] = await response.json();
+        if (controller.signal.aborted) return;
+        setJobs(next);
+        setError('');
+      } catch {
+        if (!controller.signal.aborted) setError('Nem sikerült betölteni a szkenneléseket.');
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          timer = setTimeout(fetchJobs, 5000);
+        }
+      }
     }
-  };
 
-  if (loading) {
-    return <div style={{ textAlign: 'center', marginTop: '3rem' }}>Loading scans...</div>;
+    void fetchJobs();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [refresh]);
+
+  async function deleteJob(job: Job) {
+    if (deleting.current || !window.confirm(`Törlöd ezt a szkennelést? ${job.name}`)) return;
+    deleting.current = true;
+    setDeleteError('');
+    try {
+      const response = await fetch(`${API_URL}/jobs/${job.id}`, { method: 'DELETE' });
+      if (!response.ok) throw new Error();
+      setJobs(previous => previous.filter(item => item.id !== job.id));
+      setRefresh(previous => previous + 1);
+    } catch {
+      setDeleteError('Nem sikerült törölni a szkennelést.');
+    } finally {
+      deleting.current = false;
+    }
   }
 
   return (
-    <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-        <h2><Layers style={{ verticalAlign: 'bottom', marginRight: '8px' }} /> Scan Library</h2>
-        <button onClick={fetchJobs} style={{ padding: '0.4em 0.8em', fontSize: '0.9em', display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-          <RefreshCw size={16} /> Refresh
+    <section aria-labelledby="library-heading">
+      <div className="page-heading">
+        <h1 id="library-heading">Szkennelések</h1>
+        <button className="button" aria-label="Szkennelések frissítése" onClick={() => setRefresh(previous => previous + 1)}>
+          <RefreshCw size={16} aria-hidden="true" /> Frissítés
         </button>
       </div>
-
-      <div style={{ height: '300px', width: '100%', marginBottom: '2rem', borderRadius: '12px', overflow: 'hidden', border: '1px solid rgba(255,255,255,0.1)' }}>
-        <MapContainer center={[47.4979, 19.0402]} zoom={11} style={{ height: '100%', width: '100%' }}>
-          <TileLayer
-            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-            attribution='&copy; OpenStreetMap contributors'
-          />
-          {jobs.filter(j => j.latitude && j.longitude).map(job => (
-            <Marker key={job.id} position={[job.latitude!, job.longitude!]}>
-              <Popup>
-                <strong>{job.name}</strong><br />
-                Status: {job.status}
-              </Popup>
-            </Marker>
-          ))}
-        </MapContainer>
-      </div>
-
-      {jobs.length === 0 ? (
-        <div className="card" style={{ textAlign: 'center', padding: '4rem 2rem' }}>
-          <p style={{ opacity: 0.7, fontSize: '1.2rem' }}>No scans available. Upload a video to get started.</p>
-        </div>
-      ) : (
-        <div className="job-list">
-          {jobs.map(job => (
-            <div key={job.id} className="card job-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                <h3 style={{ margin: 0 }}>{job.name}</h3>
-                <span className={`job-status status-${job.status}`}>
-                  {job.status.replace(/_/g, ' ')}
-                </span>
-              </div>
-              
-              <div style={{ opacity: 0.6, fontSize: '0.9rem' }}>
-                {new Date(job.created_at).toLocaleString()}
-              </div>
-
-              {job.error_message && (
-                <div style={{ color: '#f87171', fontSize: '0.9rem', marginTop: '0.5rem', background: 'rgba(239, 68, 68, 0.1)', padding: '0.5rem', borderRadius: '4px' }}>
-                  {job.error_message}
-                </div>
-              )}
-
-              <div style={{ display: 'flex', gap: '0.5rem', marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid rgba(255,255,255,0.1)' }}>
-                {job.status === 'COMPLETED' && (
-                  <button 
-                    style={{ flex: 1, display: 'flex', justifyContent: 'center', gap: '0.5rem', alignItems: 'center' }} 
-                    onClick={() => onViewJob(job)}
-                  >
-                    <MapIcon size={16} /> View 3D
-                  </button>
-                )}
-                <button 
-                  style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#f87171' }} 
-                  onClick={() => handleDelete(job.id)}
-                  title="Delete Scan"
-                >
-                  <Trash2 size={16} />
-                </button>
-              </div>
-            </div>
-          ))}
+      {error && <p className="error" role="alert">{error}</p>}
+      {deleteError && <p className="error" role="alert">{deleteError}</p>}
+      {loading && <p role="status">Betöltés…</p>}
+      {!loading && !error && !jobs.length && (
+        <div className="empty-library">
+          <p>Még nincs szkennelés.</p>
+          <button className="button primary" onClick={onNewScan}>Felvételek feltöltése</button>
         </div>
       )}
-    </div>
+
+      <ul className="scans">
+        {jobs.map(job => {
+          const finished = job.status === 'COMPLETED' || job.status === 'FAILED';
+          const hasResults = job.status === 'COMPLETED' && (job.model_path || job.orthophoto_path);
+          return (
+            <li key={job.id}>
+              <div className="scan-row">
+                <div className="scan-title">
+                  <h2>{job.name}</h2>
+                  <time dateTime={job.created_at}>{dateFormat.format(new Date(job.created_at))}</time>
+                </div>
+                <span className="scan-status" data-status={job.status}>{statusLabel[job.status] ?? job.status}</span>
+                <div className="scan-actions">
+                  {hasResults && (
+                    <button className="button" onClick={() => onViewJob(job)}>
+                      Megnyitás <ChevronRight size={16} aria-hidden="true" />
+                    </button>
+                  )}
+                  {finished && (
+                    <button className="icon-button" onClick={() => void deleteJob(job)}
+                      aria-label={`Törlés: ${job.name}`}>
+                      <Trash2 size={17} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
+              {!hasResults && job.status === 'COMPLETED' && (
+                <p className="scan-error">Ehhez a szkenneléshez nincs megnyitható fájl. Futtasd újra az eredeti felvételekből.</p>
+              )}
+              {job.error_message && (
+                <div className="scan-error">
+                  <p>{job.error_message}</p>
+                  {job.processing_log_path && (
+                    <a href={`${API_URL}${job.processing_log_path}`}>Feldolgozási napló letöltése</a>
+                  )}
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }

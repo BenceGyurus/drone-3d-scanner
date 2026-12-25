@@ -1,127 +1,219 @@
-import asyncio
+import json
+import logging
+import math
 import os
+from pathlib import Path
 import shutil
+import socket
+import struct
 import subprocess
-import ffmpeg
-import random
-from sqlalchemy.orm import Session
-import models, database
 
-DATA_DIR = os.path.join(os.getcwd(), "data")
-# HOST_DATA_DIR is required so the backend knows where the data folder is mounted on the host machine.
-# This is necessary because we are spawning a sibling Docker container that needs to mount the host path.
-HOST_DATA_DIR = os.getenv("HOST_DATA_DIR", DATA_DIR)
+import database
+from models import JobStatus, ScanJob
 
-async def process_video_task(job_id: int, video_path: str):
-    db: Session = database.SessionLocal()
-    job = db.query(models.ScanJob).filter(models.ScanJob.id == job_id).first()
-    if not job:
-        db.close()
+log = logging.getLogger(__name__)
+DATA_DIR = database.DATA_DIR
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi"}
+PHOTO_EXTENSIONS = {".jpg", ".jpeg"}
+ODM_IMAGE = "opendronemap/odm@sha256:c0d9a0c56fcb97277b9a9f0c30f2c274afb14344ec378c9bb1d231623017596b"
+ORTHOPHOTO_RESOLUTION = 2
+
+
+def extract_frames(video, pattern):
+    result = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(video), "-map", "0:v:0",
+         "-vf", "fps=2", "-q:v", "2", "-threads", "2", str(pattern)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Could not read video. FFmpeg: {result.stderr.strip()[-800:]}")
+
+
+def odm_container(job_id, *options):
+    host_data = Path(os.environ.get("HOST_DATA_DIR") or DATA_DIR)
+    if os.getenv("ODM_DISCOVER_DATA_MOUNT") == "1":
+        result = subprocess.run(
+            ["docker", "inspect", "--format",
+             '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Source}}{{end}}{{end}}',
+             socket.gethostname()],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        if not result.stdout.strip():
+            raise RuntimeError("Docker cannot find the scanner data mount (/app/data).")
+        host_data = Path(result.stdout.strip())
+
+    return [
+        "docker", "run", "--rm", "--shm-size", "1g",
+        "--user", f"{os.getuid()}:{os.getgid()}",
+        "--mount", f"type=bind,source={host_data / str(job_id)},target=/datasets/{job_id}",
+        *options,
+        os.getenv("ODM_IMAGE", ODM_IMAGE),
+    ]
+
+
+def odm_command(job_id):
+    return [
+        *odm_container(job_id),
+        "--project-path", "/datasets", "--gltf", "--use-3dmesh", "--optimize-disk-space",
+        "--pc-quality", os.getenv("ODM_POINT_CLOUD_QUALITY", "high"),
+        "--mesh-size", "300000",
+        "--orthophoto-resolution", str(ORTHOPHOTO_RESOLUTION),
+        "--max-concurrency", os.getenv("ODM_MAX_CONCURRENCY", "2"),
+        str(job_id),
+    ]
+
+
+def rerender_local_orthophoto(job_id, orthophoto, log_path, long_side):
+    # Without GPS, reconstruction units are arbitrary. Reuse the mesh at a useful pixel size.
+    pixels_per_unit = 100 * 2048 / (ORTHOPHOTO_RESOLUTION * long_side)
+    project = f"/datasets/{job_id}"
+    detail = orthophoto.with_name("odm_orthophoto_detail.tif")
+    threads = os.getenv("ODM_MAX_CONCURRENCY", "2")
+    command = [
+        *odm_container(
+            job_id, "-e", f"OMP_NUM_THREADS={threads}",
+            "--entrypoint", "/code/SuperBuild/install/bin/odm_orthophoto",
+        ),
+        "-inputFiles", f"{project}/odm_texturing/odm_textured_model_geo.obj",
+        "-outputFile", f"{project}/odm_orthophoto/{detail.name}",
+        "-logFile", f"{project}/odm_orthophoto/detail.log",
+        "-outputCornerFile", f"{project}/odm_orthophoto/detail_corners.txt",
+        "-resolution", str(pixels_per_unit),
+    ]
+    run_odm(command, log_path=log_path)
+    detail.replace(orthophoto)
+
+
+def run_odm(cmd, log_path):
+    with log_path.open("ab") as output:
+        start = output.tell()
+        result = subprocess.run(cmd, stdout=output, stderr=subprocess.STDOUT)
+    if result.returncode == 0:
         return
 
-    job_folder = os.path.join(DATA_DIR, str(job.id))
-    images_folder = os.path.join(job_folder, "images")
-    os.makedirs(images_folder, exist_ok=True)
-    
-    # Paths for host mounting
-    host_job_folder = os.path.join(HOST_DATA_DIR, str(job.id))
+    with log_path.open("rb") as output:
+        output.seek(max(start, log_path.stat().st_size - 8192))
+        tail = output.read().decode("utf-8", errors="replace").strip()
+    if result.returncode == 137 or "Killed" in tail or "Error code 137" in tail:
+        raise RuntimeError("ODM was killed. Check available RAM or lower ODM_POINT_CLOUD_QUALITY.")
+    if result.returncode == 125:
+        raise RuntimeError(f"Docker could not start ODM. {tail[-800:]}")
+    raise RuntimeError(
+        f"ODM failed (exit {result.returncode}). Check photo overlap and sharpness, "
+        "then see the processing log for details."
+    )
 
-    try:
-        # Step 1: Extract frames using FFmpeg
-        job.status = models.JobStatus.EXTRACTING_FRAMES
-        db.commit()
-        
+
+def raster_info(source):
+    return json.loads(subprocess.check_output(["gdalinfo", "-json", str(source)], text=True))
+
+
+def create_orthophoto_preview(source, destination):
+    width, height = raster_info(source)["size"]
+    scale = min(1, 4096 / max(width, height))
+    subprocess.run(
+        ["gdal_translate", "-q", "-of", "PNG", "-r", "average", "-outsize",
+         str(max(1, round(width * scale))), str(max(1, round(height * scale))),
+         str(source), str(destination)],
+        check=True,
+        env={**os.environ, "GDAL_PAM_ENABLED": "NO"},
+    )
+
+
+def write_y_up_model(source, destination):
+    # ODM writes Z-up geometry. Rotate the scene to glTF's Y-up axis without re-encoding the mesh.
+    with source.open("rb") as model, destination.open("wb") as output:
+        magic, version, size, json_size, chunk = struct.unpack("<4sIII4s", model.read(20))
+        if (magic, version, chunk) != (b"glTF", 2, b"JSON") or size != source.stat().st_size or json_size > size - 20:
+            raise RuntimeError("ODM produced an invalid GLB model.")
+        document = json.loads(model.read(json_size))
+        nodes = document["nodes"]
+        for scene in document["scenes"]:
+            root = {
+                "rotation": [-math.sqrt(0.5), 0, 0, math.sqrt(0.5)],
+                "children": scene["nodes"],
+            }
+            scene["nodes"] = [len(nodes)]
+            nodes.append(root)
+        metadata = json.dumps(document, separators=(",", ":")).encode("utf-8")
+        metadata += b" " * (-len(metadata) % 4)
+        output.write(struct.pack("<4sIII4s", magic, version, size - json_size + len(metadata), len(metadata), chunk))
+        output.write(metadata)
+        shutil.copyfileobj(model, output)
+
+
+def process_scan_task(job_id: int, captures: list[Path]):
+    with database.SessionLocal() as db:
+        job = db.get(ScanJob, job_id)
+        if job is None:
+            return
+
+        job_folder = DATA_DIR / str(job_id)
+        images = job_folder / "images"
+        staging = job_folder / "results"
+        public = DATA_DIR / "public" / str(job_id)
+        published = False
         try:
-            (
-                ffmpeg
-                .input(video_path)
-                .filter('fps', fps=2)
-                .output(os.path.join(images_folder, 'image_%04d.jpg'), **{'qscale:v': 2})
-                .run(capture_stdout=True, capture_stderr=True)
-            )
-        except ffmpeg.Error as e:
-            raise Exception(f"FFmpeg error: {e.stderr.decode('utf8')}")
+            images.mkdir()
+            job.status = JobStatus.EXTRACTING_FRAMES
+            db.commit()
+            for index, source in enumerate(captures):
+                if source.suffix in VIDEO_EXTENSIONS:
+                    extract_frames(source, images / f"capture_{index:04d}_%06d.jpg")
+                else:
+                    # Keep original EXIF and avoid storing two copies of large JPEG inputs.
+                    os.link(source, images / f"capture_{index:04d}.jpg")
 
-        images = [f for f in os.listdir(images_folder) if f.endswith('.jpg')]
-        if not images:
-            raise Exception("No frames extracted from video.")
+            if len(list(images.iterdir())) < 3:
+                raise RuntimeError("A scan needs at least 3 overlapping photos or video frames.")
 
-        # Step 2 & 3: Process with OpenDroneMap CLI via Docker
-        job.status = models.JobStatus.PROCESSING_ODM
-        db.commit()
+            job.status = JobStatus.PROCESSING_ODM
+            db.commit()
+            log_path = job_folder / "processing.log"
+            run_odm(odm_command(job_id), log_path=log_path)
 
-        # We spawn the opendronemap/odm container. It will read from /datasets/{job_id}/images
-        odm_cmd = [
-            "docker", "run", "--rm",
-            "-v", f"{HOST_DATA_DIR}:/datasets",
-            "opendronemap/odm",
-            "--project-path", "/datasets",
-            str(job.id)
-        ]
-        
-        # We can add parameters to speed up or improve results
-        odm_cmd.extend(["--fast-orthophoto"])
+            model = job_folder / "odm_texturing" / "odm_textured_model_geo.glb"
+            orthophoto = job_folder / "odm_orthophoto" / "odm_orthophoto.tif"
+            for source, description in [(model, "the GLB model"), (orthophoto, "the orthophoto")]:
+                if not source.is_file() or not source.stat().st_size:
+                    raise RuntimeError(f"ODM did not produce {description}. See the processing log.")
 
-        process = subprocess.run(odm_cmd, capture_output=True, text=True)
-        
-        if process.returncode != 0:
-            raise Exception(f"ODM failed: {process.stderr}\n{process.stdout}")
+            georeferenced = (job_folder / "odm_georeferencing" / "proj.txt").is_file()
+            info = raster_info(orthophoto)
+            if georeferenced:
+                extent = info.get("wgs84Extent", {}).get("coordinates")
+                if extent and extent[0]:
+                    longitude, latitude = zip(*extent[0])
+                    job.latitude = (min(latitude) + max(latitude)) / 2
+                    job.longitude = (min(longitude) + max(longitude)) / 2
+            elif (long_side := max(info["size"])) < 1536:
+                rerender_local_orthophoto(job_id, orthophoto, log_path, long_side)
 
-        # Step 4: Collect Results
-        job.status = models.JobStatus.DOWNLOADING_RESULTS
-        db.commit()
-
-        public_folder = os.path.join(DATA_DIR, "public", str(job.id))
-        os.makedirs(public_folder, exist_ok=True)
-        
-        # Collect 3D Model
-        model_file = os.path.join(job_folder, "odm_texturing", "odm_textured_model_geo.obj")
-        if not os.path.exists(model_file):
-            model_file = os.path.join(job_folder, "odm_texturing", "odm_textured_model.obj")
-        
-        if os.path.exists(model_file):
-            shutil.copy(model_file, os.path.join(public_folder, "model.obj"))
-            texture_file = os.path.join(os.path.dirname(model_file), "odm_textured_model_geo_material0000_map_Kd.png")
-            if not os.path.exists(texture_file):
-                texture_file = os.path.join(os.path.dirname(model_file), "odm_textured_model_material0000_map_Kd.png")
-            if os.path.exists(texture_file):
-                shutil.copy(texture_file, os.path.join(public_folder, "texture.png"))
-            
-            mtl_file = os.path.join(os.path.dirname(model_file), "odm_textured_model_geo.mtl")
-            if not os.path.exists(mtl_file):
-                mtl_file = os.path.join(os.path.dirname(model_file), "odm_textured_model.mtl")
-            if os.path.exists(mtl_file):
-                shutil.copy(mtl_file, os.path.join(public_folder, "model.mtl"))
-            
-            job.model_path = f"/public/{job.id}/model.obj"
-            
-        # Collect Orthophoto
-        ortho_file = os.path.join(job_folder, "odm_orthophoto", "odm_orthophoto.tif")
-        if os.path.exists(ortho_file):
-            shutil.copy(ortho_file, os.path.join(public_folder, "orthophoto.tif"))
-            job.orthophoto_path = f"/public/{job.id}/orthophoto.tif"
-
-        # Mocking GPS for demonstration on the map
-        job.latitude = 47.4979 + (random.random() * 0.02 - 0.01)
-        job.longitude = 19.0402 + (random.random() * 0.02 - 0.01)
-
-        job.status = models.JobStatus.COMPLETED
-        db.commit()
-
-        # Step 5: Cleanup raw video and processing files
-        try:
-            os.remove(video_path)
-            # Remove the ODM output folders (keep the public copied assets)
-            for item in os.listdir(job_folder):
-                item_path = os.path.join(job_folder, item)
-                if os.path.isdir(item_path):
-                    shutil.rmtree(item_path)
-        except Exception as e:
-            print(f"Warning: Cleanup failed: {e}")
-
-    except Exception as e:
-        job.status = models.JobStatus.FAILED
-        job.error_message = str(e)
-        db.commit()
-    finally:
-        db.close()
+            job.status = JobStatus.DOWNLOADING_RESULTS
+            db.commit()
+            staging.mkdir()
+            create_orthophoto_preview(orthophoto, staging / "orthophoto.png")
+            write_y_up_model(model, staging / "model.glb")
+            orthophoto.rename(staging / "orthophoto.tif")
+            public.parent.mkdir(exist_ok=True)
+            staging.rename(public)
+            published = True
+            job.model_path = f"/public/{job_id}/model.glb"
+            job.orthophoto_path = f"/public/{job_id}/orthophoto.tif"
+            try:
+                shutil.rmtree(job_folder)
+            except OSError:
+                log.exception("Could not clean up scan %s", job_id)
+            job.status = JobStatus.COMPLETED
+            db.commit()
+        except Exception as error:
+            log.exception("Scan %s failed", job_id)
+            db.rollback()
+            if published:
+                shutil.rmtree(public, ignore_errors=True)
+            job.status = JobStatus.FAILED
+            job.error_message = str(error)
+            db.commit()

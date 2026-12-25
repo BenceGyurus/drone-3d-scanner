@@ -1,25 +1,21 @@
-from pydantic import BaseModel
-from typing import Optional
 from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict
+
 from models import JobStatus
 
-class ScanJobBase(BaseModel):
-    name: str
 
-class ScanJobCreate(ScanJobBase):
-    pass
+class ScanJob(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
 
-class ScanJob(ScanJobBase):
     id: int
+    name: str
     status: JobStatus
-    error_message: Optional[str] = None
-    model_path: Optional[str] = None
-    orthophoto_path: Optional[str] = None
-    latitude: Optional[float] = None
-    longitude: Optional[float] = None
+    error_message: str | None = None
+    processing_log_path: str | None = None
+    model_path: str | None = None
+    orthophoto_path: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
     created_at: datetime
-    updated_at: Optional[datetime] = None
-
-    class Config:
-        orm_mode = True
-        from_attributes = True
+    updated_at: datetime | None = None

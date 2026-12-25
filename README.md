@@ -1,49 +1,50 @@
-# drone-3d-scanner
+# Drone 3D Scanner
 
-A modern, minimalist web application to extract frames from drone videos, process them with OpenDroneMap (ODM), and visualize the resulting 3D models in an interactive browser viewer.
+Drónfotókból és videókból teljes, textúrázott 3D modell és felülnézeti ortofotó készíthető. Egy szkenneléshez több kameraállás felvételeit is fel lehet tölteni. A böngészőben forgatható és nagyítható a 3D modell, a felülnézet külön megnyitható. A textúrákat tartalmazó GLB és a teljes felbontású TIFF letölthető.
 
-## Features
+## Indítás
 
-- **Video Upload**: Upload drone videos directly in the browser. The backend automatically extracts frames using FFmpeg.
-- **OpenDroneMap Integration**: Feeds extracted frames into NodeODM for photogrammetry processing.
-- **3D Viewer**: Interactively view the generated 3D models (OBJ/GLB) directly in the browser.
-- **Library**: Keep track of past scans, their statuses, and download previous results.
-
-## Quick Start (with Docker Compose)
-
-The easiest way to run the application is using the pre-built images from GitHub Container Registry (GHCR) along with the official OpenDroneMap NodeODM image.
+Docker Engine és Docker Compose szükséges. A repó gyökerében futtasd:
 
 ```bash
-docker-compose up -d
+docker compose up --build -d
 ```
 
-Once started, the application will be available at:
-- **Frontend**: http://localhost
-- **Backend API**: http://localhost:8000
+A felület a [http://localhost](http://localhost) címen nyílik meg. A szerver az első szkenneléskor letölti a rögzített OpenDroneMap-képet, ami egy ideig eltarthat. A szkennelések és a kimenetek a `backend/data` könyvtárba kerülnek. Ha a 80-as vagy a 8000-es port foglalt, az indítás előtt állítsd be a `SCANNER_PORT` vagy `SCANNER_API_PORT` változót.
 
-The backend natively orchestrates the `opendronemap/odm` Docker container dynamically as needed using Docker socket mounting.
+## Felvétel
 
-### GPU Support
+- **Udvar.** A lefelé néző kamerával készíts egymást átfedő sávokat, majd külön ferde sorozatot a fa és az épületek körül. Ha a lomb alatti talaj is fontos, fotózd meg oldalról vagy a lomb alól, ahol rálátsz. Az ortofotón a lombkorona takarja a talajt, a láthatóvá tett részeket a forgatható 3D modellen lehet ellenőrizni.
+- **Tető.** Menj körbe több szögből. Készíts felső képeket is, és ügyelj rá, hogy a tetősíkok, az eresz és az épület sarkai több felvételen közösen látszódjanak.
+- **Részletesség.** Használd az eredeti, éles JPEG-eket. A szomszédos felvételek nagyjából 75–80%-a fedje egymást. Egy szkenneléshez lehetőleg azonos kamerát és zoomállást használj. Videónál az FFmpeg másodpercenként két képkockát vesz ki, az eredeti képméreten.
+- **Helymeghatározás.** A JPEG-ek GPS-adatai megmaradnak. Videóképkockákból helyi felülnézet készülhet, amelynek nincs hiteles földrajzi pozíciója vagy méretaránya.
 
-To run ODM with GPU support for significantly faster processing, you can edit `backend/processing.py` to change the `opendronemap/odm` image string to `opendronemap/odm:gpu`, and pass the `--gpus all` flags to the subprocess arguments. You must have the NVIDIA Container Toolkit installed on your Linux host.
+## Feldolgozás
 
-## Development
+A várakozó szkennelések egymás után futnak. Alapértelmezésben az ODM sűrű, `high` minőségű pontfelhőt és legfeljebb 300 000 csúcsból álló hálót céloz. A felülnézetet a 3D hálóból rendereli, GPS-es felvételeknél 2 cm/pixel célfelbontással, ha a forrás ezt támogatja. Ha GPS nélkül túl kicsi kép adódik a rekonstrukció helyi méretarányából, a felülnézet hosszabbik oldalán nagyjából 2048 pixelt céloz. Az előnézeti PNG hosszabbik oldala legfeljebb 4096 pixel. A letölthető TIFF a renderelt felülnézet teljes felbontását őrzi meg.
 
-### Backend (Python/FastAPI)
+Ha egy nagy szkennelés elfogyasztja a rendelkezésre álló memóriát, új indítás előtt állítható az `ODM_POINT_CLOUD_QUALITY` (például `medium`) és az `ODM_MAX_CONCURRENCY` (alapérték `2`). A hibás ODM-futás naplója letölthető a szkennelés sorából. A sikeres szkennelés ideiglenes fájljai törlődnek. Sikertelen szkennelésnél az eredeti feltöltés és az ideiglenes fájlok a könyvtárból való törlésig megmaradnak.
+
+A régi OBJ-fájlok továbbra is letölthetők. Az új GLB-t és a böngészős felülnézetet a felvételek újbóli feldolgozása állítja elő.
+
+## Fejlesztés
+
+A backendhez Python 3.11, Docker-hozzáférés, FFmpeg és a GDAL parancssori eszközei szükségesek.
 
 ```bash
 cd backend
 python3 -m venv .venv
-source .venv/bin/activate
+. .venv/bin/activate
 pip install -r requirements.txt
-pytest test_main.py
-uvicorn main:app --reload
+PYTHONPATH=. pytest
+uvicorn main:app
 ```
 
-### Frontend (React/Vite)
+A frontendhez Node.js 22 szükséges. A Vite a `/api` kéréseket automatikusan a helyi 8000-es portra továbbítja.
 
 ```bash
 cd frontend
-npm install
+npm ci
+npm test
 npm run dev
 ```
