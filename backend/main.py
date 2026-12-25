@@ -18,7 +18,7 @@ import models
 import processing
 import schemas
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 FINISHED_STATUSES = (models.JobStatus.COMPLETED, models.JobStatus.FAILED)
 mimetypes.add_type("model/gltf-binary", ".glb")
 

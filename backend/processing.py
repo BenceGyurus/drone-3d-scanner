@@ -3,6 +3,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import struct
@@ -30,17 +31,39 @@ def extract_frames(video, pattern):
         raise RuntimeError(f"Could not read video. FFmpeg: {result.stderr.strip()[-800:]}")
 
 
+CONTAINER_ID_PATTERNS = (
+    (Path("/proc/self/mountinfo"), re.compile(r"/containers/([0-9a-f]{64})/(?:hostname|hosts|resolv\.conf)\b")),
+    (Path("/proc/self/cgroup"), re.compile(r"(?:docker[-/]|cri-containerd-)([0-9a-f]{64})\b")),
+)
+
+
+def current_container_id():
+    # Watchtower preserves the old container's hostname on recreate, so read the live ID from /proc first.
+    for path, pattern in CONTAINER_ID_PATTERNS:
+        try:
+            match = pattern.search(path.read_text())
+        except OSError:
+            continue
+        if match:
+            return match.group(1)
+    return socket.gethostname()
+
+
 def odm_container(job_id, *options):
-    host_data = Path(os.environ.get("HOST_DATA_DIR") or DATA_DIR)
-    if os.getenv("ODM_DISCOVER_DATA_MOUNT") == "1":
+    configured_host_data = os.environ.get("HOST_DATA_DIR")
+    host_data = Path(configured_host_data or DATA_DIR)
+    if not configured_host_data and os.getenv("ODM_DISCOVER_DATA_MOUNT") == "1":
+        container_id = current_container_id()
         result = subprocess.run(
             ["docker", "inspect", "--format",
              '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Source}}{{end}}{{end}}',
-             socket.gethostname()],
-            check=True,
+             container_id],
             capture_output=True,
             text=True,
         )
+        if result.returncode:
+            detail = result.stderr.strip() or f"exit {result.returncode}"
+            raise RuntimeError(f"Docker cannot inspect the scanner container ({container_id}): {detail}")
         if not result.stdout.strip():
             raise RuntimeError("Docker cannot find the scanner data mount (/app/data).")
         host_data = Path(result.stdout.strip())

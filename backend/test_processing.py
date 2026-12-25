@@ -160,3 +160,42 @@ def test_separate_videos_do_not_overwrite_frames(scan):
         job = db.get(ScanJob, job_id)
         assert job.status == JobStatus.FAILED
         assert "not enough overlap" in job.error_message
+
+
+def test_odm_container_uses_live_container_id_after_watchtower_recreate(tmp_path, monkeypatch):
+    live_id = "36e15de6923f759a3c491fe9fa3c569b998b62e5ef933a42a2730c693dd54d58"
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        f"100 90 8:1 /var/lib/docker/containers/{live_id}/hostname /etc/hostname rw - ext4 /dev/sda1 rw\n"
+    )
+    monkeypatch.setattr(processing, "CONTAINER_ID_PATTERNS", ((mountinfo, processing.CONTAINER_ID_PATTERNS[0][1]),))
+    monkeypatch.setattr(processing.socket, "gethostname", lambda: "f7d3ad892e57")
+    monkeypatch.setenv("ODM_DISCOVER_DATA_MOUNT", "1")
+    monkeypatch.delenv("HOST_DATA_DIR", raising=False)
+
+    inspect_calls = []
+
+    def fake_run(cmd, **kwargs):
+        inspect_calls.append(cmd)
+        return type("Result", (), {"returncode": 0, "stdout": "/srv/scanner/data\n", "stderr": ""})()
+
+    with patch("processing.subprocess.run", side_effect=fake_run):
+        command = processing.odm_container(4)
+
+    assert inspect_calls == [[
+        "docker", "inspect", "--format",
+        '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Source}}{{end}}{{end}}',
+        live_id,
+    ]]
+    assert "type=bind,source=/srv/scanner/data/4,target=/datasets/4" in command
+
+
+def test_odm_container_prefers_explicit_host_data_dir(monkeypatch):
+    monkeypatch.setenv("ODM_DISCOVER_DATA_MOUNT", "1")
+    monkeypatch.setenv("HOST_DATA_DIR", "/custom/host/data")
+
+    with patch("processing.subprocess.run") as run:
+        command = processing.odm_container(7)
+
+    run.assert_not_called()
+    assert "type=bind,source=/custom/host/data/7,target=/datasets/7" in command

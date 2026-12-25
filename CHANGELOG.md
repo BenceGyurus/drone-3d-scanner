@@ -2,6 +2,12 @@
 
 A projekt a [Semantic Versioning](https://semver.org/) szabályait követi (`MAJOR.MINOR.PATCH`).
 
+## [1.0.1]
+
+### Javítva
+- Konténer-ID felderítés javítása `/proc/self/mountinfo` és `/proc/self/cgroup` alapján, így Watchtower automatikus újraindítás / frissítés után (amikor a régi `hostname` megmarad) sem hibázik el a `docker inspect`.
+- Explicit `HOST_DATA_DIR` környezeti változó elsőbbséget élvez az automatikus mount-felderítéssel szemben, és érthetőbb hibaüzenetet ad, ha a `docker inspect` mégis sikertelen.
+
 ## [1.0.0]
 
 ### Hozzáadva
