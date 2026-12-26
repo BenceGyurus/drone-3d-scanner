@@ -2,6 +2,13 @@
 
 A projekt a [Semantic Versioning](https://semver.org/) szabályait követi (`MAJOR.MINOR.PATCH`).
 
+## [1.2.1]
+
+### Javítva
+- Extrém távoli pontfelhő-kiugrók (pl. horizont/égbolt zaj, `NaN`/`Inf` értékek) szűrése az `odm_filterpoints` és `odm_meshing` fázisok között, megelőzve a `PoissonRecon` octree összeomlását és a `texrecon` (`Building BVH from 0 faces`, `exit 134`) hibát, valamint a hiányos 3D mesh-eket.
+- Kiugró pontok kiszűrése a félutas 3D ritka pontfelhő előnézetből is, így a kamera közelítése nem csúszik el távoli zajpontok miatt.
+- Veszteségmentes GeoTIFF (`DEFLATE`, csempézett) tömörítés publikáláskor a nem georeferált (pl. videós) ortofotókhoz, jelentősen csökkentve a fájlméretet.
+
 ## [1.2.0]
 
 ### Hozzáadva
