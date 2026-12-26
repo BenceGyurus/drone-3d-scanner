@@ -2,6 +2,16 @@
 
 A projekt a [Semantic Versioning](https://semver.org/) szabályait követi (`MAJOR.MINOR.PATCH`).
 
+## [1.2.0]
+
+### Hozzáadva
+- Félutas előzetes vázlat feldolgozás közben: az `opensfm` fázis után azonnal megnyitható a forgatható **3D pontfelhő-előnézet** (`Three.js`) és a **2D felülnézeti vázlat** (`topview.png`), amíg az exportálható textúrázott 3D modell még készül.
+- Sorban álló (`PENDING`) szkennelések törlése a felületről és a háttér-worker sorából.
+- Perzisztens feldolgozási sor: a `PENDING` (sorban álló) szkennelések megmaradnak és automatikusan elindulnak konténer-újraindulás vagy Watchtower-frissítés után.
+
+### Javítva
+- Induláskori automatikus árva ODM konténer takarítás (`scanner.managed=1` és ODM image alapján), hogy újraindítás után ne maradjon párhuzamosan futó régi ODM konténer a háttérben.
+
 ## [1.1.0]
 
 ### Hozzáadva

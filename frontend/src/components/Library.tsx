@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
-import { ChevronRight, RefreshCw, Terminal, Trash2 } from 'lucide-react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { Box, ChevronRight, Eye, Map, RefreshCw, Terminal, Trash2 } from 'lucide-react';
 import { API_URL, type Job } from '../api';
+
+const PointCloudPreview = lazy(() => import('./PointCloudPreview'));
 
 const statusLabel: Record<string, string> = {
   PENDING: 'Sorban áll',
@@ -83,6 +85,63 @@ function LiveLog({ path, active }: { path: string; active: boolean }) {
   );
 }
 
+function PreviewPanel({ job, active }: { job: Job; active: boolean }) {
+  const [mode, setMode] = useState<'pointcloud' | 'topview'>(
+    job.preview_pointcloud_path ? 'pointcloud' : 'topview',
+  );
+  const [topviewFailed, setTopviewFailed] = useState(false);
+  const activeMode = mode === 'pointcloud' && job.preview_pointcloud_path
+    ? 'pointcloud'
+    : (job.preview_topview_path ? 'topview' : 'pointcloud');
+
+  return (
+    <div className="preview-panel">
+      <div className="preview-panel-header">
+        <p className="preview-banner">
+          {active
+            ? 'Előzetes vázlat — a részletes, exportálható 3D modell és felülnézet még készül.'
+            : 'Előzetes vázlat a feldolgozásból.'}
+        </p>
+        {job.preview_pointcloud_path && job.preview_topview_path && (
+          <div className="preview-switch" role="group" aria-label="Előnézet módja">
+            <button
+              className="button"
+              aria-pressed={activeMode === 'pointcloud'}
+              onClick={() => setMode('pointcloud')}
+            >
+              <Box size={15} aria-hidden="true" /> 3D vázlat
+            </button>
+            <button
+              className="button"
+              aria-pressed={activeMode === 'topview'}
+              onClick={() => setMode('topview')}
+            >
+              <Map size={15} aria-hidden="true" /> 2D felülnézet
+            </button>
+          </div>
+        )}
+      </div>
+
+      {activeMode === 'pointcloud' && job.preview_pointcloud_path && (
+        <Suspense fallback={<p className="live-log-empty" role="status">Előzetes 3D pontfelhő betöltése…</p>}>
+          <PointCloudPreview path={job.preview_pointcloud_path} />
+        </Suspense>
+      )}
+      {activeMode === 'topview' && job.preview_topview_path && (
+        topviewFailed
+          ? <p className="live-log-empty" role="status">A 2D vázlat jelenleg nem tölthető be.</p>
+          : <div className="preview-topview">
+              <img
+                src={`${API_URL}${job.preview_topview_path}`}
+                alt={`${job.name} előzetes 2D felülnézete`}
+                onError={() => setTopviewFailed(true)}
+              />
+            </div>
+      )}
+    </div>
+  );
+}
+
 interface LibraryProps {
   onViewJob: (job: Job) => void;
   onNewScan: () => void;
@@ -95,6 +154,7 @@ export default function Library({ onViewJob, onNewScan }: LibraryProps) {
   const [error, setError] = useState('');
   const [deleteError, setDeleteError] = useState('');
   const [openLogId, setOpenLogId] = useState<number | null>(null);
+  const [openPreviewId, setOpenPreviewId] = useState<number | null>(null);
   const deleting = useRef(false);
 
   useEffect(() => {
@@ -127,7 +187,10 @@ export default function Library({ onViewJob, onNewScan }: LibraryProps) {
   }, [refresh]);
 
   async function deleteJob(job: Job) {
-    if (deleting.current || !window.confirm(`Törlöd ezt a szkennelést? ${job.name}`)) return;
+    const prompt = job.status === 'PENDING'
+      ? `Eltávolítod a sorból ezt a szkennelést? ${job.name}`
+      : `Törlöd ezt a szkennelést? ${job.name}`;
+    if (deleting.current || !window.confirm(prompt)) return;
     deleting.current = true;
     setDeleteError('');
     try {
@@ -135,6 +198,7 @@ export default function Library({ onViewJob, onNewScan }: LibraryProps) {
       if (!response.ok) throw new Error();
       setJobs(previous => previous.filter(item => item.id !== job.id));
       if (openLogId === job.id) setOpenLogId(null);
+      if (openPreviewId === job.id) setOpenPreviewId(null);
       setRefresh(previous => previous + 1);
     } catch {
       setDeleteError('Nem sikerült törölni a szkennelést.');
@@ -164,9 +228,12 @@ export default function Library({ onViewJob, onNewScan }: LibraryProps) {
       <ul className="scans">
         {jobs.map(job => {
           const finished = job.status === 'COMPLETED' || job.status === 'FAILED';
+          const deletable = finished || job.status === 'PENDING';
           const hasResults = job.status === 'COMPLETED' && (job.model_path || job.orthophoto_path);
+          const hasPreview = !hasResults && Boolean(job.preview_pointcloud_path || job.preview_topview_path);
           const stage = job.progress_stage ? (stageLabel[job.progress_stage] ?? job.progress_stage) : null;
           const logOpen = openLogId === job.id && Boolean(job.processing_log_path);
+          const previewOpen = openPreviewId === job.id && hasPreview;
           return (
             <li key={job.id}>
               <div className="scan-row">
@@ -179,6 +246,15 @@ export default function Library({ onViewJob, onNewScan }: LibraryProps) {
                   {stage && <span className="scan-stage">{stage}</span>}
                 </div>
                 <div className="scan-actions">
+                  {hasPreview && (
+                    <button
+                      className="button"
+                      aria-expanded={previewOpen}
+                      onClick={() => setOpenPreviewId(current => (current === job.id ? null : job.id))}
+                    >
+                      <Eye size={15} aria-hidden="true" /> Előnézet
+                    </button>
+                  )}
                   {job.processing_log_path && (
                     <button
                       className="button"
@@ -193,9 +269,9 @@ export default function Library({ onViewJob, onNewScan }: LibraryProps) {
                       Megnyitás <ChevronRight size={16} aria-hidden="true" />
                     </button>
                   )}
-                  {finished && (
+                  {deletable && (
                     <button className="icon-button" onClick={() => void deleteJob(job)}
-                      aria-label={`Törlés: ${job.name}`}>
+                      aria-label={job.status === 'PENDING' ? `Eltávolítás a sorból: ${job.name}` : `Törlés: ${job.name}`}>
                       <Trash2 size={17} aria-hidden="true" />
                     </button>
                   )}
@@ -212,6 +288,7 @@ export default function Library({ onViewJob, onNewScan }: LibraryProps) {
                   )}
                 </div>
               )}
+              {previewOpen && <PreviewPanel job={job} active={!finished} />}
               {logOpen && job.processing_log_path && (
                 <LiveLog path={job.processing_log_path} active={!finished} />
               )}

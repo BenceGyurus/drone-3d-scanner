@@ -18,24 +18,53 @@ import models
 import processing
 import schemas
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 FINISHED_STATUSES = (models.JobStatus.COMPLETED, models.JobStatus.FAILED)
+DELETABLE_STATUSES = (*FINISHED_STATUSES, models.JobStatus.PENDING)
 mimetypes.add_type("model/gltf-binary", ".glb")
+
+
+def enqueue_job(app: FastAPI, job_id: int, captures: list[Path]):
+    future = app.state.worker.submit(processing.process_scan_task, job_id, captures)
+    app.state.futures[job_id] = future
+    future.add_done_callback(
+        lambda done, jid=job_id, futures=app.state.futures: futures.pop(jid, None)
+        if futures.get(jid) is done else None
+    )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     (database.DATA_DIR / "public").mkdir(exist_ok=True)
     models.Base.metadata.create_all(bind=database.engine)
+    processing.cleanup_orphan_odm_containers()
+    resumed: list[tuple[int, list[Path]]] = []
     with database.SessionLocal() as db:
         db.execute(
             update(models.ScanJob)
-            .where(models.ScanJob.status.not_in(FINISHED_STATUSES))
+            .where(models.ScanJob.status.not_in(DELETABLE_STATUSES))
             .values(status=models.JobStatus.FAILED, error_message="The scanner restarted during processing. Upload the capture again.")
         )
+        pending_jobs = (
+            db.query(models.ScanJob)
+            .filter(models.ScanJob.status == models.JobStatus.PENDING)
+            .order_by(models.ScanJob.id.asc())
+            .all()
+        )
+        for job in pending_jobs:
+            job_folder = database.DATA_DIR / str(job.id)
+            captures = sorted(path for path in job_folder.glob("source_*") if path.is_file())
+            if captures:
+                resumed.append((job.id, captures))
+            else:
+                job.status = models.JobStatus.FAILED
+                job.error_message = "Uploaded files were missing after restart. Upload the capture again."
         db.commit()
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="scanner") as worker:
         app.state.worker = worker
+        app.state.futures = {}
+        for job_id, captures in resumed:
+            enqueue_job(app, job_id, captures)
         yield
 
 
@@ -88,7 +117,7 @@ def create_job(
 
     db.refresh(job)
     response = schemas.ScanJob.model_validate(job)
-    request.app.state.worker.submit(processing.process_scan_task, job.id, [job_folder / name for name in names])
+    enqueue_job(request.app, job.id, [job_folder / name for name in names])
     return response
 
 
@@ -112,15 +141,39 @@ def find_job(db, job_id):
 
 def job_response(job):
     result = schemas.ScanJob.model_validate(job)
+    job_folder = database.DATA_DIR / str(job.id)
     if job.status == models.JobStatus.PROCESSING_ODM:
         result.progress_stage = processing.ACTIVE_STAGES.get(job.id)
-    if job.status != models.JobStatus.COMPLETED and log_path(job.id).is_file():
-        result.processing_log_path = f"/jobs/{job.id}/log"
+    if job.status != models.JobStatus.COMPLETED:
+        if log_path(job.id).is_file():
+            result.processing_log_path = f"/jobs/{job.id}/log"
+        if processing.find_topview_preview(job_folder) is not None:
+            result.preview_topview_path = f"/jobs/{job.id}/preview/topview"
+        if (job_folder / "opensfm" / "reconstruction.json").is_file():
+            result.preview_pointcloud_path = f"/jobs/{job.id}/preview/pointcloud"
     return result
 
 
 def log_path(job_id):
     return database.DATA_DIR / str(job_id) / "processing.log"
+
+
+@app.get("/jobs/{job_id}/preview/topview")
+def get_topview_preview(job_id: int, db: Session = Depends(database.get_db)):
+    find_job(db, job_id)
+    path = processing.find_topview_preview(database.DATA_DIR / str(job_id))
+    if path is None:
+        raise HTTPException(404, "No topview preview is available yet.")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/jobs/{job_id}/preview/pointcloud")
+def get_pointcloud_preview(job_id: int, db: Session = Depends(database.get_db)):
+    find_job(db, job_id)
+    path = processing.build_pointcloud_preview(database.DATA_DIR / str(job_id))
+    if path is None:
+        raise HTTPException(404, "No point cloud preview is available yet.")
+    return FileResponse(path, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/jobs/{job_id}/log")
@@ -158,12 +211,17 @@ def download_result(
 
 
 @app.delete("/jobs/{job_id}")
-def delete_job(job_id: int, db: Session = Depends(database.get_db)):
+def delete_job(job_id: int, request: Request, db: Session = Depends(database.get_db)):
     # Serialize removal with uploads that can reuse a deleted SQLite row ID.
     db.execute(text("BEGIN IMMEDIATE"))
     job = find_job(db, job_id)
-    if job.status not in FINISHED_STATUSES:
+    if job.status not in DELETABLE_STATUSES:
         raise HTTPException(409, "Wait for the scan to finish before deleting it.")
+    if job.status == models.JobStatus.PENDING:
+        future = request.app.state.futures.get(job_id)
+        if future is not None and not future.cancel() and not future.done():
+            raise HTTPException(409, "The scan has already started processing.")
+        request.app.state.futures.pop(job_id, None)
 
     for folder in [database.DATA_DIR / str(job_id), database.DATA_DIR / "public" / str(job_id)]:
         if folder.exists():

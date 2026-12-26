@@ -86,4 +86,65 @@ describe('Scanner', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Napló' }));
     expect(await screen.findByText(/Densifying point cloud/)).toBeInTheDocument();
   });
+
+  it('opens the intermediate 2D and 3D preview panel while exportable model is still processing', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/jobs/')) {
+        return Response.json([{
+          id: 11,
+          name: 'Ház',
+          status: 'PROCESSING_ODM',
+          progress_stage: 'openmvs',
+          preview_topview_path: '/jobs/11/preview/topview',
+          preview_pointcloud_path: '/jobs/11/preview/pointcloud',
+          created_at: '2026-12-26T00:15:00Z',
+        }]);
+      }
+      return Response.json([]);
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Szkennelések' }));
+
+    const previewButton = await screen.findByRole('button', { name: 'Előnézet' });
+    fireEvent.click(previewButton);
+    expect(await screen.findByText(/exportálható 3D modell és felülnézet még készül/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '2D felülnézet' }));
+    expect(screen.getByRole('img', { name: 'Ház előzetes 2D felülnézete' })).toHaveAttribute('src', '/api/jobs/11/preview/topview');
+  });
+
+  it('allows deleting a queued scan from the library', async () => {
+    const confirmMock = vi.fn(() => true);
+    vi.stubGlobal('confirm', confirmMock);
+    try {
+      fetchMock.mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (init?.method === 'DELETE' && url.endsWith('/jobs/12')) {
+          return Response.json({ status: 'ok' });
+        }
+        if (url.endsWith('/jobs/')) {
+          return Response.json([{
+            id: 12,
+            name: 'Sorban álló',
+            status: 'PENDING',
+            created_at: '2026-12-26T01:30:00Z',
+          }]);
+        }
+        return Response.json([]);
+      });
+
+      render(<App />);
+      fireEvent.click(screen.getByRole('button', { name: 'Szkennelések' }));
+
+      const removeButton = await screen.findByRole('button', { name: 'Eltávolítás a sorból: Sorban álló' });
+      fireEvent.click(removeButton);
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledWith('/api/jobs/12', { method: 'DELETE' });
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      vi.stubGlobal('fetch', fetchMock);
+    }
+  });
 });

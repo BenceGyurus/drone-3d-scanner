@@ -7,6 +7,8 @@ export type Job = {
   progress_stage?: string | null;
   error_message?: string | null;
   processing_log_path?: string | null;
+  preview_topview_path?: string | null;
+  preview_pointcloud_path?: string | null;
   latitude?: number | null;
   longitude?: number | null;
   model_path?: string | null;

@@ -139,6 +139,52 @@ h2 { font-size: 1.05rem; line-height: 1.3; }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.preview-panel {
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.preview-panel-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.preview-banner { font-size: .85rem; color: var(--muted); }
+.preview-switch { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.preview-switch button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
+.preview-stage { position: relative; background: #242e2a; }
+.preview-canvas { width: 100%; height: min(50vh, 420px); min-height: 280px; }
+.preview-canvas canvas { display: block; width: 100%; height: 100%; }
+.preview-hint {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  background: rgba(24, 31, 28, .82);
+  color: #e2ebe7;
+  padding: 5px 10px;
+  border-radius: 4px;
+  font-size: .78rem;
+  pointer-events: none;
+}
+.preview-topview {
+  background: #242e2a;
+  display: flex;
+  justify-content: center;
+  padding: 12px;
+}
+.preview-topview img {
+  display: block;
+  max-width: 100%;
+  max-height: min(55vh, 460px);
+  border-radius: 4px;
+  background: white;
+}
 .scan-actions { display: flex; align-items: center; gap: 4px; justify-content: end; }
 .empty-library { padding: 40px 0; border-block: 1px solid var(--line); }
 .empty-library p { margin-bottom: 12px; }

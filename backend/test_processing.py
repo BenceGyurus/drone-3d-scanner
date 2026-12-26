@@ -240,3 +240,24 @@ def test_video_extraction_fps_caps_total_frames_for_long_videos(monkeypatch):
 
     with patch("processing.video_duration_seconds", return_value=None):
         assert processing.video_extraction_fps([Path("unknown.mp4")]) == pytest.approx(2.0)
+
+
+def test_cleanup_orphan_odm_containers_removes_labeled_containers():
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] == ["docker", "ps"] and "label=scanner.managed=1" in cmd:
+            return type("Result", (), {"returncode": 0, "stdout": "abc123\ndef456\n", "stderr": ""})()
+        if cmd[:2] == ["docker", "ps"]:
+            return type("Result", (), {"returncode": 0, "stdout": "def456\nghi789\n", "stderr": ""})()
+        return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    with patch("processing.subprocess.run", side_effect=fake_run):
+        processing.cleanup_orphan_odm_containers()
+
+    assert calls == [
+        ["docker", "ps", "-q", "--filter", "label=scanner.managed=1"],
+        ["docker", "ps", "-q", "--filter", f"ancestor={processing.ODM_IMAGE}"],
+        ["docker", "rm", "-f", "abc123", "def456", "ghi789"],
+    ]

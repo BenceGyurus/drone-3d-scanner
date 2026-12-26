@@ -1,3 +1,4 @@
+from array import array
 import json
 import logging
 import math
@@ -86,6 +87,33 @@ def current_container_id():
     return socket.gethostname()
 
 
+ODM_MANAGED_LABEL = "scanner.managed=1"
+
+
+def cleanup_orphan_odm_containers():
+    image = os.getenv("ODM_IMAGE", ODM_IMAGE)
+    container_ids = []
+    for filter_expr in (f"label={ODM_MANAGED_LABEL}", f"ancestor={image}"):
+        try:
+            listed = subprocess.run(
+                ["docker", "ps", "-q", "--filter", filter_expr],
+                capture_output=True,
+                text=True,
+            )
+        except OSError:
+            return
+        if listed.returncode != 0:
+            continue
+        for line in listed.stdout.splitlines():
+            cid = line.strip()
+            if cid and cid not in container_ids:
+                container_ids.append(cid)
+    if not container_ids:
+        return
+    log.warning("Stopping %d orphaned ODM container(s): %s", len(container_ids), ", ".join(container_ids))
+    subprocess.run(["docker", "rm", "-f", *container_ids], capture_output=True, text=True)
+
+
 def odm_container(job_id, *options):
     configured_host_data = os.environ.get("HOST_DATA_DIR")
     host_data = Path(configured_host_data or DATA_DIR)
@@ -108,6 +136,8 @@ def odm_container(job_id, *options):
     return [
         "docker", "run", "--rm", "--shm-size", "1g",
         "-e", "PYTHONUNBUFFERED=1",
+        "--label", ODM_MANAGED_LABEL,
+        "--label", f"scanner.job={job_id}",
         "--user", f"{os.getuid()}:{os.getgid()}",
         "--mount", f"type=bind,source={host_data / str(job_id)},target=/datasets/{job_id}",
         *options,
@@ -161,6 +191,79 @@ def read_log_tail(log_path: Path, lines: int) -> str:
         chunk = handle.read().decode("utf-8", errors="replace")
     cleaned = [strip_ansi(line).rstrip() for line in chunk.splitlines()]
     return "\n".join(cleaned[-lines:])
+
+
+def find_topview_preview(job_folder: Path) -> Path | None:
+    stats = job_folder / "opensfm" / "stats"
+    for candidate in [stats / "topview.png", *sorted(stats.glob("topview*.png"))]:
+        if candidate.is_file() and candidate.stat().st_size:
+            return candidate
+    return None
+
+
+def build_pointcloud_preview(job_folder: Path, max_points: int = 60000) -> Path | None:
+    source = job_folder / "opensfm" / "reconstruction.json"
+    if not source.is_file() or not source.stat().st_size:
+        return None
+    cache = job_folder / "preview_points.bin"
+    try:
+        source_mtime = source.stat().st_mtime
+        if cache.is_file() and cache.stat().st_mtime >= source_mtime and cache.stat().st_size >= 4:
+            return cache
+        reconstructions = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(reconstructions, list) or not reconstructions:
+        return None
+
+    best = max(reconstructions, key=lambda rec: len(rec.get("points") or {}) if isinstance(rec, dict) else 0)
+    points_dict = best.get("points") if isinstance(best, dict) else None
+    if not isinstance(points_dict, dict) or not points_dict:
+        return None
+
+    entries = list(points_dict.values())
+    if len(entries) > max_points:
+        step = len(entries) / max_points
+        entries = [entries[int(index * step)] for index in range(max_points)]
+
+    coords = []
+    colors = bytearray()
+    for point in entries:
+        if not isinstance(point, dict):
+            continue
+        xyz = point.get("coordinates")
+        rgb = point.get("color", (200, 200, 200))
+        if not isinstance(xyz, list) or len(xyz) != 3:
+            continue
+        try:
+            x, y, z = float(xyz[0]), float(xyz[1]), float(xyz[2])
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            continue
+        coords.append((x, y, z))
+        for channel in (rgb if isinstance(rgb, list) and len(rgb) == 3 else (200, 200, 200)):
+            colors.append(max(0, min(255, int(round(float(channel))))))
+
+    if not coords:
+        return None
+
+    mid = len(coords) // 2
+    mx = sorted(point[0] for point in coords)[mid]
+    my = sorted(point[1] for point in coords)[mid]
+    mz = sorted(point[2] for point in coords)[mid]
+    positions = array("f")
+    for x, y, z in coords:
+        # Rotate OpenSfM Z-up into Three.js Y-up around the cloud's median center.
+        positions.extend((x - mx, z - mz, -(y - my)))
+
+    temp = cache.with_suffix(".tmp")
+    with temp.open("wb") as output:
+        output.write(struct.pack("<I", len(coords)))
+        output.write(positions.tobytes())
+        output.write(colors)
+    temp.replace(cache)
+    return cache
 
 
 def _record_odm_line(job_id: int | None, raw_line: bytes):
